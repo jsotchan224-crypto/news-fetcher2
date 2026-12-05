@@ -29,7 +29,6 @@ export default {
       return lastPeriod >= 200 ? cut.slice(0, lastPeriod + 1) : cut.slice(0, 398) + "…";
     };
 
-    // 清理 YouTube 影片說明欄（保留中央社/公視正文，僅去除電頭括號與社群廣告）
     const cleanYtDescription = (raw) => {
       const lines = raw
         .split(/\r?\n/)
@@ -59,7 +58,12 @@ export default {
           tracks[0];
         if (!track || !track.baseUrl) return "";
 
-        const capRes = await fetch(track.baseUrl);
+        const capRes = await fetch(track.baseUrl + "&fmt=srv1", {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Referer": "https://www.youtube.com/"
+          }
+        });
         if (!capRes.ok) return "";
         const capXml = await capRes.text();
         const texts = [...capXml.matchAll(/<text[^>]*>([\s\S]*?)<\/text>/g)]
@@ -93,7 +97,11 @@ export default {
         .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
         .replace(/<aside[\s\S]*?<\/aside>/gi, " ");
 
-      const rawBlocks = [...cleanedHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(m => m[1]);
+      // 優先鎖定中央社與報導者正文區塊
+      const scopeMatch = cleanedHtml.match(/<div[^>]+class=["'][^"']*(?:paragraph|article-body|story-body)[^"']*["'][^>]*>([\s\S]*?)<\/div>\s*<(?:div|section|aside)/i);
+      const targetHtml = scopeMatch ? scopeMatch[1] : cleanedHtml;
+
+      const rawBlocks = [...targetHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(m => m[1]);
       const paragraphs = rawBlocks
         .map(p => cleanText(p).replace(/^（中央社[^）]{1,25}）/, "").trim())
         .filter(p =>
@@ -109,10 +117,10 @@ export default {
       return formatLongSummary(combined);
     };
 
-    // 透過說明欄網址或 Google 新聞站內搜尋找到中央社原文，抓滿 200～400 字內文摘要
+    // 直接透過中央社官方 RSS 庫精準配對對應新聞文章並抓滿 200～400 字
     const fetchCnaWebSummary = async (videoTitle, unescapedDesc) => {
       try {
-        // 1. 檢查說明欄是否直接附有 cna.com.tw 文章連結
+        // 1. 先檢查影片說明欄是否已附有 cna.com.tw 文章網址
         const directCnaUrl = unescapedDesc.match(/https?:\/\/www\.cna\.com\.tw\/news\/[^\s"'<>]+/i)?.[0];
         if (directCnaUrl) {
           const artRes = await fetch(directCnaUrl, {
@@ -124,45 +132,70 @@ export default {
           }
         }
 
-        // 2. 用 Google 新聞 RSS 精準反查對應的中央社報導網址
+        // 2. 清理影片標題並提取核心關鍵字（拆成 2～4 字詞組比對）
         const cleanTitle = videoTitle
           .replace(/\s*[-｜|]\s*(?:中央社|CNA).*$/i, "")
           .replace(/【[^】]+】/g, " ")
-          .replace(/[｜|／/]/g, " ")
+          .replace(/[｜|／/「」『』？?！!、，,：:]/g, " ")
           .trim();
-        const keyword = cleanTitle.slice(0, 18);
-        if (keyword.length < 4) return "";
+        const tokens = cleanTitle.split(/\s+/).filter(t => t.length >= 2);
+        if (tokens.length === 0) return "";
 
-        const gNewsUrl = `https://news.google.com/rss/search?q=${encodeURIComponent("site:cna.com.tw " + keyword)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`;
-        const gRes = await fetch(gNewsUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
-        if (gRes.ok) {
-          const gXml = await gRes.text();
-          // 從 Google 新聞 RSS 的 description 抽出較長摘要，並嘗試追蹤原文
-          const firstItem = gXml.match(/<item>([\s\S]*?)<\/item>/)?.[1] || "";
-          const gDesc = cleanText(firstItem.match(/<description>([\s\S]*?)<\/description>/)?.[1] || "");
-          if (gDesc.length >= 180) return formatLongSummary(gDesc);
-        }
+        const cnaFeeds = [
+          "https://feeds.feedburner.com/rsscna/politics",
+          "https://feeds.feedburner.com/rsscna/intworld",
+          "https://feeds.feedburner.com/rsscna/mainland",
+          "https://feeds.feedburner.com/rsscna/finance",
+          "https://feeds.feedburner.com/rsscna/technology",
+          "https://feeds.feedburner.com/rsscna/lifehealth",
+          "https://feeds.feedburner.com/rsscna/social",
+          "https://feeds.feedburner.com/rsscna/local",
+          "https://feeds.feedburner.com/rsscna/educulture"
+        ];
 
-        // 3. 備援：直接搜尋中央社站內搜尋並過濾 /news/ 正式報導網址
-        const searchRes = await fetch(`https://www.cna.com.tw/search/hysearchws.aspx?q=${encodeURIComponent(keyword)}`, {
-          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
-        });
-        if (!searchRes.ok) return "";
-        const searchHtml = await searchRes.text();
-        const articleMatches = [...searchHtml.matchAll(/href=["'](https?:\/\/www\.cna\.com\.tw\/news\/[a-z]+\/\d+\.aspx|\/news\/[a-z]+\/\d+\.aspx)["']/gi)];
-        for (const m of articleMatches.slice(0, 3)) {
-          const fullUrl = m[1].startsWith("http") ? m[1] : "https://www.cna.com.tw" + m[1];
-          const artRes = await fetch(fullUrl, {
-            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+        let bestMatch = null;
+        let bestScore = 0;
+
+        await Promise.all(cnaFeeds.map(async (feedUrl) => {
+          try {
+            const res = await fetch(feedUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
+            if (!res.ok) return;
+            const xml = await res.text();
+            const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
+            for (const m of items) {
+              const block = m[1];
+              const itemTitle = cleanText(block.match(/<title[^>]*>([\s\S]*?)<\/title>/)?.[1] || "");
+              const itemLink = (block.match(/<link[^>]*>([\s\S]*?)<\/link>/)?.[1] || "").trim();
+              const itemDesc = cleanText(block.match(/<description[^>]*>([\s\S]*?)<\/description>/)?.[1] || "");
+
+              // 計算標題重疊字元分數
+              let score = 0;
+              for (const tk of tokens) {
+                if (itemTitle.includes(tk)) score += tk.length;
+              }
+              // 至少要有連續 4 個字以上重疊才算同一則新聞
+              if (score > bestScore && score >= 4 && itemLink) {
+                bestScore = score;
+                bestMatch = { link: itemLink, desc: itemDesc };
+              }
+            }
+          } catch (e) {}
+        }));
+
+        if (bestMatch) {
+          const artRes = await fetch(bestMatch.link, {
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Accept-Language": "zh-TW,zh;q=0.9"
+            }
           });
-          if (!artRes.ok) continue;
-          const artHtml = await artRes.text();
-          // 確認該報導標題與影片標題有重疊關鍵字，避免抓到側邊欄熱門新聞
-          if (artHtml.includes(keyword.slice(0, 5))) {
-            const sum = extractArticleSummary(artHtml);
-            if (sum.length >= 180) return sum;
+          if (artRes.ok) {
+            const fullSum = extractArticleSummary(await artRes.text());
+            if (fullSum.length >= 180) return fullSum;
           }
+          if (bestMatch.desc.length >= 100) return formatLongSummary(bestMatch.desc);
         }
+
         return "";
       } catch (e) {
         return "";
@@ -207,23 +240,23 @@ export default {
           const videoTitle = cleanText(titleMatch?.[1] || "").replace(/\s*-\s*YouTube$/i, "");
           const unescapedDesc = descMatch ? JSON.parse(`"${descMatch[1]}"`) : "";
 
-          // 1. 先從影片說明欄擷取（已保留中央社第一段導言）
+          // 1. 先從影片說明欄擷取
           let summary = cleanYtDescription(unescapedDesc);
 
-          // 2. 不足 200 字時，擷取影片字幕軌道補齊
+          // 2. 若為中央社影片且不足 200 字，優先從中央社官方 RSS 庫配對對應全文抓滿 200～400 字
+          if (summary.length < 200 && (html.includes("中央社") || html.includes("CNA"))) {
+            const cnaSum = await fetchCnaWebSummary(videoTitle, unescapedDesc);
+            if (cnaSum.length > summary.length) {
+              summary = cnaSum;
+            }
+          }
+
+          // 3. 若仍不足 200 字，擷取影片字幕軌道補齊
           if (summary.length < 200) {
             const captionText = await extractYtCaptions(html);
             if (captionText) {
               const merged = summary ? `${summary} ${captionText}` : captionText;
               summary = formatLongSummary(merged);
-            }
-          }
-
-          // 3. 若仍不足 200 字且為中央社影片，從中央社官網對應文字稿補滿 200～400 字
-          if (summary.length < 200 && (html.includes("中央社") || html.includes("CNA"))) {
-            const cnaSum = await fetchCnaWebSummary(videoTitle, unescapedDesc);
-            if (cnaSum.length > summary.length) {
-              summary = cnaSum;
             }
           }
 
