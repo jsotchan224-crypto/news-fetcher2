@@ -21,7 +21,6 @@ export default {
         .trim();
     };
 
-    // 精準控制摘要長度落在 200～400 字之間，並在句號處自然收尾
     const formatLongSummary = (rawText) => {
       const text = cleanText(rawText);
       if (text.length <= 400) return text;
@@ -30,7 +29,6 @@ export default {
       return lastPeriod >= 200 ? cut.slice(0, lastPeriod + 1) : cut.slice(0, 398) + "…";
     };
 
-    // 清理 YouTube 影片說明欄並組合成 200～400 字
     const cleanYtDescription = (raw) => {
       const lines = raw
         .split(/\r?\n/)
@@ -57,9 +55,7 @@ export default {
       return Infinity;
     };
 
-    // 從整頁 HTML 提取所有正文 <p> 段落，累積直到達 260～400 字
     const extractArticleSummary = (html) => {
-      // 移除頁首導覽列、頁尾與側邊欄雜訊，避免抓到選單文字
       const cleanedHtml = html
         .replace(/<header[\s\S]*?<\/header>/gi, " ")
         .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
@@ -67,7 +63,6 @@ export default {
         .replace(/<aside[\s\S]*?<\/aside>/gi, " ");
 
       const rawBlocks = [...cleanedHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(m => m[1]);
-
       const paragraphs = rawBlocks
         .map(p => cleanText(p))
         .filter(p =>
@@ -75,14 +70,12 @@ export default {
           !/訂閱|版權所有|延伸閱讀|看更多|點我看|相關新聞|記者.*報導$|編輯：|攝影：|圖片來源|公視新聞網|關鍵字|分享至|複製連結|字級大小/.test(p)
         );
 
-      // 逐段累加，直到總字數達到 260 字以上（最多不超過 400 字）
       let combined = "";
       for (const p of paragraphs) {
         combined = combined ? combined + " " + p : p;
         if (combined.length >= 260) break;
       }
 
-      // 若 <p> 段落總和仍不足 180 字，補充 meta description
       if (combined.length < 180) {
         const metaDesc = cleanText(
           html.match(/<meta[^>]+(?:name|property)=["'](?:og:description|description)["'][^>]+content=["']([\s\S]*?)["']/i)?.[1] ||
@@ -92,13 +85,15 @@ export default {
           combined = metaDesc + (combined ? " " + combined : "");
         }
       }
-
       return formatLongSummary(combined);
     };
 
     // 從公視新聞網文章內抽出內嵌的 YouTube 影片網址
     const extractYoutubeUrl = (html) => {
-      const ytMatch = html.match(/(?:youtube\.com\/embed\/|youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/);
+      const normalized = html.replace(/\\\//g, "/");
+      const ytMatch =
+        normalized.match(/(?:youtube\.com\/embed\/|youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/) ||
+        normalized.match(/data-video-id=["']([\w-]{11})["']/i);
       return ytMatch ? `https://www.youtube.com/watch?v=${ytMatch[1]}` : "";
     };
 
@@ -121,7 +116,42 @@ export default {
         }
 
         const summary = extractArticleSummary(html);
-        const youtube = extractYoutubeUrl(html);
+        let youtube = extractYoutubeUrl(html);
+
+        // 若公視文章頁內未直接嵌入 YouTube 連結，改用標題向 YouTube 搜尋對應的公視新聞影片
+        if (!youtube && targetUrl.includes("news.pts.org.tw")) {
+          const rawTitle = cleanText(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || "");
+          if (rawTitle.length >= 6) {
+            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視新聞 " + rawTitle)}`;
+            const ytRes = await fetch(ytSearchUrl, {
+              headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept-Language": "zh-TW,zh;q=0.9"
+              }
+            });
+            if (ytRes.ok) {
+              const ytHtml = await ytRes.text();
+              const dataMatch = ytHtml.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/);
+              if (dataMatch) {
+                const ytData = JSON.parse(dataMatch[1]);
+                const sections = ytData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+                for (const sec of sections) {
+                  const items = sec?.itemSectionRenderer?.contents || [];
+                  for (const item of items) {
+                    const v = item?.videoRenderer;
+                    const owner = v?.ownerText?.runs?.[0]?.text || "";
+                    if (v?.videoId && (owner.includes("公視") || owner.includes("PTS"))) {
+                      youtube = `https://www.youtube.com/watch?v=${v.videoId}`;
+                      break;
+                    }
+                  }
+                  if (youtube) break;
+                }
+              }
+            }
+          }
+        }
+
         return new Response(JSON.stringify({ summary, youtube }), { headers: corsHeaders });
       } catch (e) {
         return new Response(JSON.stringify({ summary: "", error: e.message }), { headers: corsHeaders });
