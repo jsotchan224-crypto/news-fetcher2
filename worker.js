@@ -21,7 +21,6 @@ export default {
         .trim();
     };
 
-    // 精準控制摘要長度落在 200～400 字之間，並在句號處自然收尾
     const formatLongSummary = (rawText) => {
       const text = cleanText(rawText);
       if (text.length <= 400) return text;
@@ -30,7 +29,6 @@ export default {
       return lastPeriod >= 200 ? cut.slice(0, lastPeriod + 1) : cut.slice(0, 398) + "…";
     };
 
-    // 清理 YouTube 影片說明欄（過濾掉頻道宣傳、社群連結、Hashtag），累積組合成 200～400 字
     const cleanYtDescription = (raw) => {
       const lines = raw
         .split(/\r?\n/)
@@ -38,11 +36,10 @@ export default {
         .filter(l =>
           l.length >= 6 &&
           !l.startsWith("#") &&
-          !/訂閱|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|詳細新聞內容|公視新聞網|支持公視|更多新聞|https?:\/\//i.test(l)
+          !/訂閱|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|詳細新聞內容|公視新聞網|支持公視|更多新聞|中央社記者|https?:\/\//i.test(l)
         );
       let acc = "";
       for (const line of lines) {
-        // 移除「記者／綜合報導」等純署名短句，保留實質新聞敘述
         if (/^(?:記者|攝影|編輯)[／：:].{1,15}$/.test(line)) continue;
         acc = acc ? acc + " " + line : line;
         if (acc.length >= 280) break;
@@ -50,7 +47,6 @@ export default {
       return formatLongSummary(acc);
     };
 
-    // 從 YouTube 影片頁面擷取字幕軌道（captionTracks）作為影片內容摘要補充
     const extractYtCaptions = async (html) => {
       try {
         const capMatch = html.match(/"captionTracks":\s*(\[[\s\S]*?\])/);
@@ -101,15 +97,58 @@ export default {
         .map(p => cleanText(p))
         .filter(p =>
           p.length >= 18 &&
-          !/訂閱|版權所有|延伸閱讀|看更多|點我看|相關新聞|記者.*報導$|編輯：|攝影：|圖片來源/.test(p)
+          !/訂閱|版權所有|延伸閱讀|看更多|點我看|相關新聞|記者.*報導$|編輯：|攝影：|圖片來源|本網站之文字|禁止轉載/.test(p)
         );
 
       let combined = "";
       for (const p of paragraphs) {
         combined = combined ? combined + " " + p : p;
-        if (combined.length >= 260) break;
+        if (combined.length >= 280) break;
       }
       return formatLongSummary(combined);
+    };
+
+    // 用標題反查中央社官網對應文字報導，補足 200～400 字內文摘要
+    const fetchCnaWebSummary = async (videoTitle, unescapedDesc) => {
+      try {
+        // 1. 先檢查影片說明欄是否已附有 cna.com.tw 新聞網址
+        const directCnaUrl = unescapedDesc.match(/https?:\/\/www\.cna\.com\.tw\/news\/[^\s"'<>]+/i)?.[0];
+        if (directCnaUrl) {
+          const artRes = await fetch(directCnaUrl, {
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+          });
+          if (artRes.ok) {
+            const sum = extractArticleSummary(await artRes.text());
+            if (sum.length >= 180) return sum;
+          }
+        }
+
+        // 2. 用影片標題關鍵字搜尋中央社官網
+        const cleanTitle = videoTitle
+          .replace(/\s*[-｜|]\s*(?:中央社|CNA).*$/i, "")
+          .replace(/【[^】]+】/g, " ")
+          .replace(/[｜|／/]/g, " ")
+          .trim();
+        const keyword = cleanTitle.slice(0, 16);
+        if (keyword.length < 4) return "";
+
+        const searchRes = await fetch(`https://www.cna.com.tw/search/hysearchws.aspx?q=${encodeURIComponent(keyword)}`, {
+          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+        });
+        if (!searchRes.ok) return "";
+        const searchHtml = await searchRes.text();
+        const firstArticle = searchHtml.match(/href=["'](https?:\/\/www\.cna\.com\.tw\/news\/[a-z]+\/\d+\.aspx|\/news\/[a-z]+\/\d+\.aspx)["']/i)?.[1];
+        if (!firstArticle) return "";
+
+        const fullUrl = firstArticle.startsWith("http") ? firstArticle : "https://www.cna.com.tw" + firstArticle;
+        const artRes = await fetch(fullUrl, {
+          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+        });
+        if (!artRes.ok) return "";
+        return extractArticleSummary(await artRes.text());
+      } catch (e) {
+        return "";
+      }
     };
 
     const collectVideoRenderers = (obj, list = []) => {
@@ -144,12 +183,16 @@ export default {
         if (!res.ok) throw new Error("HTTP " + res.status);
         const html = await res.text();
 
-        // 直接針對 YouTube 影片本身進行摘要（優先取影片完整說明文，不足 200 字時以影片字幕補齊至 200～400 字）
         if (targetUrl.includes("youtube.com/watch")) {
           const descMatch = html.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/);
+          const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+          const videoTitle = cleanText(titleMatch?.[1] || "").replace(/\s*-\s*YouTube$/i, "");
           const unescapedDesc = descMatch ? JSON.parse(`"${descMatch[1]}"`) : "";
+
+          // 1. 先從影片說明欄擷取
           let summary = cleanYtDescription(unescapedDesc);
 
+          // 2. 不足 200 字時，擷取影片字幕軌道補齊
           if (summary.length < 200) {
             const captionText = await extractYtCaptions(html);
             if (captionText) {
@@ -158,10 +201,17 @@ export default {
             }
           }
 
+          // 3. 若仍不足 200 字且為中央社影片，自動從中央社官網對應文字稿補滿 200～400 字
+          if (summary.length < 200 && (html.includes("中央社") || html.includes("CNA"))) {
+            const cnaSum = await fetchCnaWebSummary(videoTitle, unescapedDesc);
+            if (cnaSum.length > summary.length) {
+              summary = cnaSum;
+            }
+          }
+
           return new Response(JSON.stringify({ summary }), { headers: corsHeaders });
         }
 
-        // 報導者一般文章網址
         return new Response(JSON.stringify({ summary: extractArticleSummary(html) }), { headers: corsHeaders });
       } catch (e) {
         return new Response(JSON.stringify({ summary: "", error: e.message }), { headers: corsHeaders });
@@ -206,7 +256,7 @@ export default {
       } catch (e) {}
     })();
 
-    // 2. 公視新聞網 YouTube 官方頻道 RSS（UCexpzYDEnfmAvPSfG4xbcjA）
+    // 2. 公視新聞網 YouTube 官方頻道 RSS
     const ptsRssTask = (async () => {
       try {
         const res = await fetch("https://www.youtube.com/feeds/videos.xml?channel_id=UCexpzYDEnfmAvPSfG4xbcjA", {
