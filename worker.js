@@ -29,7 +29,6 @@ export default {
       return lastPeriod >= 220 ? cut.slice(0, lastPeriod + 1) : cut + "…";
     };
 
-    // 清理 YouTube 影片說明欄（過濾掉頻道訂閱、社群連結、Hashtag 雜訊）
     const cleanYtDescription = (raw) => {
       const lines = raw
         .split(/\r?\n/)
@@ -54,7 +53,6 @@ export default {
         if (!res.ok) throw new Error("HTTP " + res.status);
         const html = await res.text();
 
-        // 若為 YouTube 影片網址，擷取影片完整說明文
         if (targetUrl.includes("youtube.com/watch")) {
           const descMatch = html.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/);
           if (descMatch) {
@@ -63,7 +61,6 @@ export default {
           }
         }
 
-        // 報導者與公視新聞內文提取
         let articleScope = html;
         const mainMatch =
           html.match(/<div[^>]+class=["'][^"']*(?:paragraph|post-article|article-body|story-body)[^"']*["'][^>]*>([\s\S]*?)<\/div>\s*<(?:div|section|footer)/i) ||
@@ -126,50 +123,52 @@ export default {
       } catch (e) {}
     })();
 
-    // 2. 中央社 YouTube 頻道 (@cnalive)
+    // 2. 中央社 YouTube 影片（透過 YouTube 搜尋頁面抓取「中央社」本週最新影片）
     const cnaYoutubeTask = (async () => {
       try {
-        // 先從中央社頻道首頁取得官方 channelId（若失敗則用備用 ID）
-        let channelId = "UC74-r581c012119388894";
-        try {
-          const chRes = await fetch("https://www.youtube.com/@cnalive", {
-            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
-          });
-          if (chRes.ok) {
-            const chHtml = await chRes.text();
-            const idMatch = chHtml.match(/"externalId":"(UC[\w-]+)"/) || chHtml.match(/channel_id=(UC[\w-]+)/);
-            if (idMatch) channelId = idMatch[1];
+        // sp=EgIIAw%253D%253D 為 YouTube 篩選條件：「本週上傳 (This week)」
+        const searchUrl = "https://www.youtube.com/results?search_query=%E4%B8%AD%E5%A4%AE%E7%A4%BE&sp=EgIIAw%253D%253D";
+        const res = await fetch(searchUrl, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept-Language": "zh-TW,zh;q=0.9"
           }
-        } catch (e) {}
-
-        const ytFeedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
-        const res = await fetch(ytFeedUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
+        });
         if (!res.ok) return;
-        const xml = await res.text();
-        const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)];
+        const html = await res.text();
 
-        for (const m of entries) {
-          const block = m[1];
-          const videoId = (block.match(/<yt:videoId>([\s\S]*?)<\/yt:videoId>/)?.[1] || "").trim();
-          const title = cleanText(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || "");
-          const rawDesc = block.match(/<media:description>([\s\S]*?)<\/media:description>/)?.[1] || "";
-          const pubStr = (block.match(/<published>([\s\S]*?)<\/published>/)?.[1] || "").trim();
-          const pubTime = pubStr ? Date.parse(pubStr) : Date.now();
+        // 解析 YouTube 搜尋結果內嵌的 ytInitialData JSON
+        const dataMatch = html.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/);
+        if (!dataMatch) return;
+        const ytData = JSON.parse(dataMatch[1]);
 
-          if (!isNaN(pubTime) && pubTime < cutoffTime) continue;
+        const sections = ytData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+        for (const sec of sections) {
+          const items = sec?.itemSectionRenderer?.contents || [];
+          for (const item of items) {
+            const v = item?.videoRenderer;
+            if (!v || !v.videoId) continue;
 
-          const ytLink = videoId ? `https://www.youtube.com/watch?v=${videoId}` : "";
-          if (title && ytLink && !seenLinks.has(ytLink)) {
-            seenLinks.add(ytLink);
-            results.push({
-              source: "中央社",
-              tag: "影音新聞",
-              title,
-              summary: cleanYtDescription(rawDesc),
-              link: "",
-              youtube: ytLink,
-              time: isNaN(pubTime) ? Date.now() : pubTime
-            });
+            // 確認頻道名稱包含「中央社」
+            const owner = v?.ownerText?.runs?.[0]?.text || "";
+            if (!owner.includes("中央社")) continue;
+
+            const title = (v?.title?.runs?.[0]?.text || "").trim();
+            const ytLink = `https://www.youtube.com/watch?v=${v.videoId}`;
+            const snippet = (v?.detailedMetadataSnippets?.[0]?.snippetText?.runs || []).map(r => r.text).join("");
+
+            if (title && !seenLinks.has(ytLink)) {
+              seenLinks.add(ytLink);
+              results.push({
+                source: "中央社",
+                tag: "影音新聞",
+                title,
+                summary: cleanText(snippet),
+                link: "",
+                youtube: ytLink,
+                time: Date.now()
+              });
+            }
           }
         }
       } catch (e) {}
