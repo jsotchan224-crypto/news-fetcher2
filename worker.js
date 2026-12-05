@@ -97,7 +97,6 @@ export default {
       return ytMatch ? `https://www.youtube.com/watch?v=${ytMatch[1]}` : "";
     };
 
-    // 取得 YouTube 影片渲染器的頻道名稱（相容 ownerText / longBylineText / shortBylineText）
     const getYtChannelName = (v) => {
       return (
         v?.ownerText?.runs?.[0]?.text ||
@@ -107,7 +106,7 @@ export default {
       );
     };
 
-    // ========== 模式 A：點選單則新聞時，抓取 200～400 字完整內文摘要與內嵌影片 ==========
+    // ========== 模式 A：點選單則新聞時，抓取 200～400 字完整內文摘要與 YouTube 影片 ==========
     if (targetUrl && targetUrl.startsWith("https://")) {
       try {
         const res = await fetch(targetUrl, {
@@ -128,7 +127,7 @@ export default {
         const summary = extractArticleSummary(html);
         let youtube = extractYoutubeUrl(html);
 
-        // 若公視文章頁內未直接嵌入 YouTube 連結，擷取核心關鍵字向 YouTube 搜尋本週 4 分鐘以下公視新聞影片
+        // 若公視文章頁內未直接嵌入 YouTube 連結，使用核心關鍵字搜尋公視 YouTube 頻道對應影片
         if (!youtube && targetUrl.includes("news.pts.org.tw")) {
           const rawTitle = cleanText(
             html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
@@ -139,10 +138,11 @@ export default {
             .replace(/[「」『』？?！!、，,：:]/g, " ")
             .trim();
 
-          // 取前半段主標題（最多 15 個字）作為精準搜尋關鍵字
-          const coreKeyword = rawTitle.split(/\s+/)[0].slice(0, 15);
+          // 取前 10 個字作為核心關鍵字，命中率最高
+          const coreKeyword = rawTitle.split(/\s+/)[0].slice(0, 10);
           if (coreKeyword.length >= 4) {
-            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視 " + coreKeyword)}&sp=EgYIAxABGAE%3D`;
+            // 加上 sp=EgIIAw%3D%3D（本週上傳），不強制限縮短片參數避免漏掉 4 分鐘出頭的新聞
+            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視新聞 " + coreKeyword)}&sp=EgIIAw%3D%3D`;
             const ytRes = await fetch(ytSearchUrl, {
               headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -162,7 +162,8 @@ export default {
                     if (!v?.videoId) continue;
                     const owner = getYtChannelName(v);
                     const lengthText = v?.lengthText?.simpleText || "";
-                    if ((owner.includes("公視") || owner.includes("PTS")) && parseDurationSeconds(lengthText) <= 240) {
+                    // 確認為公視/PTS 官方頻道，且非整點新聞大直播（<= 300 秒）
+                    if ((owner.includes("公視") || owner.includes("PTS")) && parseDurationSeconds(lengthText) <= 300) {
                       youtube = `https://www.youtube.com/watch?v=${v.videoId}`;
                       break;
                     }
