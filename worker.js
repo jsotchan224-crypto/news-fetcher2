@@ -7,7 +7,7 @@ export default {
     };
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
-    // 計算「本週（近 7 天）」的時間門檻（毫秒）
+    // 本週（近 7 天）時間門檻
     const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
     const cutoffTime = Date.now() - SEVEN_DAYS_MS;
 
@@ -27,10 +27,7 @@ export default {
       { source: "中央社", defaultTag: "地方", url: "https://feeds.feedburner.com/rsscna/local" },
       { source: "中央社", defaultTag: "文教", url: "https://feeds.feedburner.com/rsscna/educulture" },
       { source: "中央社", defaultTag: "運動", url: "https://feeds.feedburner.com/rsscna/sport" },
-      { source: "中央社", defaultTag: "娛樂", url: "https://feeds.feedburner.com/rsscna/stars" },
-
-      // 3. 公視新聞（RSS 來源）
-      { source: "公視新聞", defaultTag: "焦點", url: "https://news.pts.org.tw/xml/newsfeed.xml" }
+      { source: "中央社", defaultTag: "娛樂", url: "https://feeds.feedburner.com/rsscna/stars" }
     ];
 
     const cleanText = (raw) => {
@@ -50,8 +47,8 @@ export default {
     const results = [];
     const seenLinks = new Set();
 
-    // 抓取所有 RSS（相容 <item> 與 <entry>）
-    await Promise.all(feeds.map(async (feed) => {
+    // 任務 A：平行抓取報導者與中央社全分類 RSS
+    const rssTask = Promise.all(feeds.map(async (feed) => {
       try {
         const res = await fetch(feed.url, {
           headers: {
@@ -85,7 +82,6 @@ export default {
             block.match(/<dc:date>([\s\S]*?)<\/dc:date>/)?.[1] || ""
           ).trim();
 
-          // 日期過濾：只保留本週（近 7 天內）的新聞
           const pubTime = dateStr ? Date.parse(dateStr) : Date.now();
           if (!isNaN(pubTime) && pubTime < cutoffTime) continue;
 
@@ -104,38 +100,54 @@ export default {
       } catch (e) {}
     }));
 
-    // 公視新聞備援機制：如果公視 RSS 被擋或沒抓到，直接從公視即時新聞網頁抓取最新報導（都是當天／本週最新）
-    const hasPts = results.some(r => r.source === "公視新聞");
-    if (!hasPts) {
-      try {
-        const ptsRes = await fetch("https://news.pts.org.tw/dailynews", {
-          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }
-        });
-        if (ptsRes.ok) {
-          const html = await ptsRes.text();
-          // 擷取公視即時新聞連結與標題
-          const articleMatches = [...html.matchAll(/<a[^>]+href=["'](https:\/\/news\.pts\.org\.tw\/article\/\d+)["'][^>]*>([\s\S]*?)<\/a>/g)];
-          for (const m of articleMatches) {
-            const link = m[1].trim();
-            const title = cleanText(m[2]);
-            // 過濾掉太短的按鈕文字（如「閱讀更多」）
-            if (title.length >= 8 && !seenLinks.has(link)) {
-              seenLinks.add(link);
+    // 任務 B：抓取公視新聞（同時抓即時新聞頁與首頁，支援相對路徑 /article/數字）
+    const ptsTask = (async () => {
+      const ptsPages = [
+        "https://news.pts.org.tw/dailynews",
+        "https://news.pts.org.tw/"
+      ];
+      for (const pageUrl of ptsPages) {
+        try {
+          const res = await fetch(pageUrl, {
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+              "Accept-Language": "zh-TW,zh;q=0.9"
+            }
+          });
+          if (!res.ok) continue;
+          const html = await res.text();
+
+          // 同時匹配 href="/article/838719" 與 href="https://news.pts.org.tw/article/838719"
+          const matches = [...html.matchAll(/<a[^>]+href=["'](?:https?:\/\/news\.pts\.org\.tw)?(\/article\/\d+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+          for (const m of matches) {
+            const fullLink = "https://news.pts.org.tw" + m[1];
+            const innerHtml = m[2];
+            // 優先取 title 屬性或 <h2>/<h3> 內的文字，否則取 <a> 內純文字
+            const titleAttr = innerHtml.match(/title=["']([^"']+)["']/)?.[1] || "";
+            const headingText = innerHtml.match(/<h[1-5][^>]*>([\s\S]*?)<\/h[1-5]>/i)?.[1] || "";
+            const title = cleanText(headingText || titleAttr || innerHtml);
+
+            // 過濾掉純圖片連結或太短的導覽字眼（如「詳細內容」）
+            if (title.length >= 8 && !seenLinks.has(fullLink)) {
+              seenLinks.add(fullLink);
               results.push({
                 source: "公視新聞",
-                tag: "即時新聞",
+                tag: "本週焦點",
                 title,
                 summary: "",
-                link,
+                link: fullLink,
                 time: Date.now()
               });
             }
           }
-        }
-      } catch (e) {}
-    }
+        } catch (e) {}
+      }
+    })();
 
-    // 依發布時間由新到舊排序，並移除內部排序用的 time 欄位
+    await Promise.all([rssTask, ptsTask]);
+
+    // 依時間由新到舊排序
     results.sort((a, b) => b.time - a.time);
     const output = results.map(({ time, ...rest }) => rest);
 
