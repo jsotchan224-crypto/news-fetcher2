@@ -10,15 +10,35 @@ export default {
     const reqUrl = new URL(request.url);
     const targetUrl = reqUrl.searchParams.get("url");
 
+    const decodeEntities = (str) => {
+      const named = { nbsp: " ", amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", hellip: "…", mdash: "—", ndash: "–", ldquo: "“", rdquo: "”", lsquo: "‘", rsquo: "’", middot: "·" };
+      return str.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+        if (e[0] !== "#") return named[e.toLowerCase()] ?? m;
+        const code = e[1].toLowerCase() === "x" ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+        return code <= 0x10ffff ? String.fromCodePoint(code) : m;
+      });
+    };
+
+    const stripTags = (str) => str
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<\/?[a-z!][^>]*>/gi, " ");
+
+    // 先去標籤、解碼，再去一次標籤（RSS 常把 HTML 編碼後放進內文）
     const cleanText = (raw) => {
-      return raw
-        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-        .replace(/<script[\s\S]*?<\/script>/gi, " ")
-        .replace(/<style[\s\S]*?<\/style>/gi, " ")
-        .replace(/<[^>]+>/g, " ")
-        .replace(/&nbsp;|&amp;|&quot;|&#39;|&lt;|&gt;/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
+      const once = stripTags(raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1"));
+      return decodeEntities(stripTags(decodeEntities(once))).replace(/\s+/g, " ").trim();
+    };
+
+    // 只允許抓這些網站，避免 Worker 被別人當成代理使用
+    const ALLOWED = ["twreporter.org", "cna.com.tw", "pts.org.tw", "youtube.com"];
+    const isAllowed = (u) => {
+      try {
+        const { protocol, hostname } = new URL(u);
+        return protocol === "https:" && ALLOWED.some(d => hostname === d || hostname.endsWith("." + d));
+      } catch (e) {
+        return false;
+      }
     };
 
     const formatLongSummary = (rawText) => {
@@ -36,7 +56,7 @@ export default {
         .filter(l =>
           l.length >= 6 &&
           !l.startsWith("#") &&
-          !/訂閱|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|詳細新聞內容|公視新聞網|支持公視|更多新聞|https?:\/\//i.test(l)
+          !/訂閱|官方網站|Facebook|Instagram|\bLine\b|\bApp\b|看更多|新聞稿|完整報導|詳細新聞內容|公視新聞網|支持公視|更多新聞|https?:\/\//i.test(l)
         );
       let acc = "";
       for (const line of lines) {
@@ -99,22 +119,35 @@ export default {
 
       // 優先鎖定中央社與報導者正文區塊
       const scopeMatch = cleanedHtml.match(/<div[^>]+class=["'][^"']*(?:paragraph|article-body|story-body)[^"']*["'][^>]*>([\s\S]*?)<\/div>\s*<(?:div|section|aside)/i);
-      const targetHtml = scopeMatch ? scopeMatch[1] : cleanedHtml;
 
-      const rawBlocks = [...targetHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(m => m[1]);
-      const paragraphs = rawBlocks
-        .map(p => cleanText(p).replace(/^（中央社[^）]{1,25}）/, "").trim())
-        .filter(p =>
-          p.length >= 18 &&
-          !/訂閱|版權所有|延伸閱讀|看更多|點我看|相關新聞|記者.*報導$|編輯：|攝影：|圖片來源|本網站之文字|禁止轉載/.test(p)
-        );
+      const fromHtml = (part) => {
+        const paragraphs = [...part.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)]
+          .map(m => cleanText(m[1]).replace(/^（中央社[^）]{1,25}）/, "").trim())
+          .filter(p =>
+            p.length >= 18 &&
+            !/訂閱|版權所有|延伸閱讀|看更多|點我看|相關新聞|記者.*報導$|編輯：|攝影：|圖片來源|本網站之文字|禁止轉載/.test(p)
+          );
+        let combined = "";
+        for (const p of paragraphs) {
+          combined = combined ? combined + " " + p : p;
+          if (combined.length >= 280) break;
+        }
+        return formatLongSummary(combined);
+      };
 
-      let combined = "";
-      for (const p of paragraphs) {
-        combined = combined ? combined + " " + p : p;
-        if (combined.length >= 280) break;
+      let summary = scopeMatch ? fromHtml(scopeMatch[1]) : "";
+      // 正文區塊抓到太少時，改掃整頁
+      if (summary.length < 100) {
+        const whole = fromHtml(cleanedHtml);
+        if (whole.length > summary.length) summary = whole;
       }
-      return formatLongSummary(combined);
+      // 仍太少時，用網頁自帶的描述
+      if (summary.length < 100) {
+        const meta = html.match(/<meta[^>]+(?:property|name)=["'](?:og:)?description["'][^>]*?content=(["'])([\s\S]*?)\1/i);
+        const desc = meta ? formatLongSummary(meta[2]) : "";
+        if (desc.length > summary.length) summary = desc;
+      }
+      return summary;
     };
 
     // 直接透過中央社官方 RSS 庫精準配對對應新聞文章並抓滿 200～400 字
@@ -223,7 +256,10 @@ export default {
     };
 
     // ========== 模式 A：點選單則新聞／影片時，抓取 200～400 字完整摘要 ==========
-    if (targetUrl && targetUrl.startsWith("https://")) {
+    if (targetUrl) {
+      if (!isAllowed(targetUrl)) {
+        return new Response(JSON.stringify({ summary: "", error: "不支援的網址" }), { status: 400, headers: corsHeaders });
+      }
       try {
         const res = await fetch(targetUrl, {
           headers: {
@@ -232,6 +268,7 @@ export default {
           }
         });
         if (!res.ok) throw new Error("HTTP " + res.status);
+        if (!isAllowed(res.url || targetUrl)) throw new Error("轉址到不支援的網站");
         const html = await res.text();
 
         if (targetUrl.includes("youtube.com/watch")) {
@@ -287,7 +324,7 @@ export default {
           const link = (block.match(/<link[^>]*href=["']([^"']+)["']/)?.[1] || block.match(/<link[^>]*>([\s\S]*?)<\/link>/)?.[1] || "").trim();
           const rawDesc = block.match(/<content:encoded[^>]*>([\s\S]*?)<\/content:encoded>/)?.[1] || block.match(/<description[^>]*>([\s\S]*?)<\/description>/)?.[1] || "";
           const rawCat = cleanText(block.match(/<category[^>]*>([\s\S]*?)<\/category>/)?.[1] || "");
-          const dateStr = (block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || "").trim();
+          const dateStr = (block.match(/<(?:pubDate|published|updated)>([\s\S]*?)<\//)?.[1] || "").trim();
           const pubTime = dateStr ? Date.parse(dateStr) : Date.now();
           if (!isNaN(pubTime) && pubTime < cutoffTime) continue;
 
