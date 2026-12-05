@@ -21,25 +21,31 @@ export default {
         .trim();
     };
 
-    // 整理成 200～400 字左右，並在句號處自然收尾
+    // 精準控制摘要長度落在 200～400 字之間，並在句號處自然收尾
     const formatLongSummary = (rawText) => {
       const text = cleanText(rawText);
-      if (text.length <= 380) return text;
+      if (text.length <= 400) return text;
       const cut = text.slice(0, 400);
       const lastPeriod = Math.max(cut.lastIndexOf("。"), cut.lastIndexOf("！"), cut.lastIndexOf("？"));
-      return lastPeriod >= 220 ? cut.slice(0, lastPeriod + 1) : cut + "…";
+      return lastPeriod >= 200 ? cut.slice(0, lastPeriod + 1) : cut.slice(0, 398) + "…";
     };
 
+    // 清理 YouTube 影片說明欄並組合成 200～400 字
     const cleanYtDescription = (raw) => {
       const lines = raw
         .split(/\r?\n/)
         .map(l => l.trim())
         .filter(l =>
-          l.length > 0 &&
+          l.length >= 8 &&
           !l.startsWith("#") &&
-          !/訂閱中央社|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|https?:\/\//i.test(l)
+          !/訂閱中央社|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|詳細新聞內容|記者.*報導|https?:\/\//i.test(l)
         );
-      return formatLongSummary(lines.join(" "));
+      let acc = "";
+      for (const line of lines) {
+        acc = acc ? acc + " " + line : line;
+        if (acc.length >= 260) break;
+      }
+      return formatLongSummary(acc);
     };
 
     const parseDurationSeconds = (durationStr) => {
@@ -51,26 +57,43 @@ export default {
       return Infinity;
     };
 
-    // 從公視新聞網或報導者 HTML 擷取 200～400 字正文段落
+    // 從整頁 HTML 提取所有正文 <p> 段落，累積直到達 260～400 字
     const extractArticleSummary = (html) => {
-      let articleScope = html;
-      const mainMatch =
-        html.match(/<div[^>]+class=["'][^"']*(?:post-article|paragraph|article-body|story-body)[^"']*["'][^>]*>([\s\S]*?)<\/div>\s*<(?:div|section|footer)/i) ||
-        html.match(/<article[^>]*>([\s\S]*?)<\/article>/i);
-      if (mainMatch) articleScope = mainMatch[1];
+      // 移除頁首導覽列、頁尾與側邊欄雜訊，避免抓到選單文字
+      const cleanedHtml = html
+        .replace(/<header[\s\S]*?<\/header>/gi, " ")
+        .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
+        .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
+        .replace(/<aside[\s\S]*?<\/aside>/gi, " ");
 
-      const rawBlocks = articleScope.includes("<p")
-        ? [...articleScope.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)].map(m => m[1])
-        : articleScope.split(/<br\s*\/?>/gi);
+      const rawBlocks = [...cleanedHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(m => m[1]);
 
       const paragraphs = rawBlocks
         .map(p => cleanText(p))
         .filter(p =>
-          p.length >= 20 &&
-          !/訂閱|版權所有|延伸閱讀|看更多|點我看|相關新聞|記者.*報導$|編輯：|攝影：|圖片來源/.test(p)
+          p.length >= 18 &&
+          !/訂閱|版權所有|延伸閱讀|看更多|點我看|相關新聞|記者.*報導$|編輯：|攝影：|圖片來源|公視新聞網|關鍵字|分享至|複製連結|字級大小/.test(p)
         );
 
-      return formatLongSummary(paragraphs.slice(0, 8).join(" "));
+      // 逐段累加，直到總字數達到 260 字以上（最多不超過 400 字）
+      let combined = "";
+      for (const p of paragraphs) {
+        combined = combined ? combined + " " + p : p;
+        if (combined.length >= 260) break;
+      }
+
+      // 若 <p> 段落總和仍不足 180 字，補充 meta description
+      if (combined.length < 180) {
+        const metaDesc = cleanText(
+          html.match(/<meta[^>]+(?:name|property)=["'](?:og:description|description)["'][^>]+content=["']([\s\S]*?)["']/i)?.[1] ||
+          html.match(/<meta[^>]+content=["']([\s\S]*?)["'][^>]+(?:name|property)=["'](?:og:description|description)["']/i)?.[1] || ""
+        );
+        if (metaDesc.length > combined.length) {
+          combined = metaDesc + (combined ? " " + combined : "");
+        }
+      }
+
+      return formatLongSummary(combined);
     };
 
     // 從公視新聞網文章內抽出內嵌的 YouTube 影片網址
@@ -193,7 +216,7 @@ export default {
       } catch (e) {}
     })();
 
-    // 3. 公視新聞網（直接抓取官網每日即時與焦點報導）
+    // 3. 公視新聞網
     const ptsTask = (async () => {
       for (const pageUrl of ["https://news.pts.org.tw/dailynews", "https://news.pts.org.tw/"]) {
         try {
