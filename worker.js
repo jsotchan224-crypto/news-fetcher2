@@ -88,7 +88,6 @@ export default {
       return formatLongSummary(combined);
     };
 
-    // 從公視新聞網文章內抽出內嵌的 YouTube 影片網址（支援一般網址、youtube-nocookie、跳脫斜線 \/、以及 JSON embedUrl）
     const extractYoutubeUrl = (html) => {
       const normalized = html.replace(/\\\//g, "/");
       const ytMatch =
@@ -96,6 +95,16 @@ export default {
         normalized.match(/"embedUrl"\s*:\s*"[^"]*?([\w-]{11})"/i) ||
         normalized.match(/data-(?:video-)?id=["']([\w-]{11})["']/i);
       return ytMatch ? `https://www.youtube.com/watch?v=${ytMatch[1]}` : "";
+    };
+
+    // 取得 YouTube 影片渲染器的頻道名稱（相容 ownerText / longBylineText / shortBylineText）
+    const getYtChannelName = (v) => {
+      return (
+        v?.ownerText?.runs?.[0]?.text ||
+        v?.longBylineText?.runs?.[0]?.text ||
+        v?.shortBylineText?.runs?.[0]?.text ||
+        ""
+      );
     };
 
     // ========== 模式 A：點選單則新聞時，抓取 200～400 字完整內文摘要與內嵌影片 ==========
@@ -119,7 +128,7 @@ export default {
         const summary = extractArticleSummary(html);
         let youtube = extractYoutubeUrl(html);
 
-        // 若公視文章頁內未直接嵌入 YouTube 連結，清理標題後向 YouTube 搜尋對應的公視新聞影片
+        // 若公視文章頁內未直接嵌入 YouTube 連結，擷取核心關鍵字向 YouTube 搜尋本週 4 分鐘以下公視新聞影片
         if (!youtube && targetUrl.includes("news.pts.org.tw")) {
           const rawTitle = cleanText(
             html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
@@ -128,11 +137,12 @@ export default {
             .replace(/｜公視新聞網.*$/i, "")
             .replace(/【[^】]+】/g, " ")
             .replace(/[「」『』？?！!、，,：:]/g, " ")
-            .replace(/\s+/g, " ")
             .trim();
 
-          if (rawTitle.length >= 4) {
-            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視 " + rawTitle)}`;
+          // 取前半段主標題（最多 15 個字）作為精準搜尋關鍵字
+          const coreKeyword = rawTitle.split(/\s+/)[0].slice(0, 15);
+          if (coreKeyword.length >= 4) {
+            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視 " + coreKeyword)}&sp=EgYIAxABGAE%3D`;
             const ytRes = await fetch(ytSearchUrl, {
               headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -149,8 +159,10 @@ export default {
                   const items = sec?.itemSectionRenderer?.contents || [];
                   for (const item of items) {
                     const v = item?.videoRenderer || item?.richItemRenderer?.content?.videoRenderer;
-                    const owner = v?.ownerText?.runs?.[0]?.text || "";
-                    if (v?.videoId && (owner.includes("公視") || owner.includes("PTS"))) {
+                    if (!v?.videoId) continue;
+                    const owner = getYtChannelName(v);
+                    const lengthText = v?.lengthText?.simpleText || "";
+                    if ((owner.includes("公視") || owner.includes("PTS")) && parseDurationSeconds(lengthText) <= 240) {
                       youtube = `https://www.youtube.com/watch?v=${v.videoId}`;
                       break;
                     }
@@ -229,7 +241,7 @@ export default {
             const v = item?.videoRenderer || item?.richItemRenderer?.content?.videoRenderer;
             if (!v || !v.videoId) continue;
 
-            const owner = v?.ownerText?.runs?.[0]?.text || "";
+            const owner = getYtChannelName(v);
             if (!owner.includes("中央社")) continue;
 
             const lengthText = v?.lengthText?.simpleText || "";
