@@ -50,7 +50,6 @@ export default {
       return Infinity;
     };
 
-    // 從網頁 HTML 擷取 200～400 字正文段落
     const extractArticleSummary = (html) => {
       let articleScope = html;
       const mainMatch =
@@ -72,7 +71,13 @@ export default {
       return formatLongSummary(paragraphs.slice(0, 8).join(" "));
     };
 
-    // ========== 模式 A：針對單一網址抓取 200～400 字完整內文摘要 ==========
+    // 從 HTML 抽出嵌入的 YouTube 影片網址
+    const extractYoutubeUrl = (html) => {
+      const ytMatch = html.match(/(?:youtube\.com\/embed\/|youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/);
+      return ytMatch ? `https://www.youtube.com/watch?v=${ytMatch[1]}` : "";
+    };
+
+    // ========== 模式 A：針對單一網址抓取 200～400 字完整內文摘要（及影片網址） ==========
     if (targetUrl && targetUrl.startsWith("https://")) {
       try {
         const res = await fetch(targetUrl, {
@@ -84,118 +89,24 @@ export default {
         if (!res.ok) throw new Error("HTTP " + res.status);
         const html = await res.text();
 
-        // 若為 YouTube 影片網址
         if (targetUrl.includes("youtube.com/watch")) {
           const descMatch = html.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/);
-          const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
           const unescapedDesc = descMatch ? JSON.parse(`"${descMatch[1]}"`) : "";
-
-          // 1. 優先檢查影片說明欄是否附帶「公視新聞網」文章連結 (news.pts.org.tw/article/...)
-          const ptsArticleMatch = unescapedDesc.match(/https?:\/\/news\.pts\.org\.tw\/article\/\d+/);
-          if (ptsArticleMatch) {
-            const artRes = await fetch(ptsArticleMatch[0], {
-              headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
-            });
-            if (artRes.ok) {
-              const artSummary = extractArticleSummary(await artRes.text());
-              if (artSummary.length >= 120) {
-                return new Response(JSON.stringify({ summary: artSummary }), { headers: corsHeaders });
-              }
-            }
-          }
-
-          // 2. 若說明欄沒附網址，且為公視新聞影片，用標題去公視新聞網搜尋對應文字報導
-          const pageTitle = cleanText(titleMatch?.[1] || "").replace(/\s*[-｜|]\s*公視新聞網.*$/i, "").replace(/\s*-\s*YouTube$/i, "");
-          if (html.includes("公視") && pageTitle.length >= 6) {
-            const keyword = pageTitle.split(/[｜|]/)[0].trim().slice(0, 18);
-            const searchRes = await fetch(`https://news.pts.org.tw/search/${encodeURIComponent(keyword)}`, {
-              headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
-            });
-            if (searchRes.ok) {
-              const searchHtml = await searchRes.text();
-              const firstLink = searchHtml.match(/href=["'](https?:\/\/news\.pts\.org\.tw\/article\/\d+|\/article\/\d+)["']/i)?.[1];
-              if (firstLink) {
-                const fullPtsUrl = firstLink.startsWith("http") ? firstLink : "https://news.pts.org.tw" + firstLink;
-                const artRes = await fetch(fullPtsUrl, {
-                  headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
-                });
-                if (artRes.ok) {
-                  const artSummary = extractArticleSummary(await artRes.text());
-                  if (artSummary.length >= 120) {
-                    return new Response(JSON.stringify({ summary: artSummary }), { headers: corsHeaders });
-                  }
-                }
-              }
-            }
-          }
-
-          // 3. 退回使用清理後的 YouTube 影片說明欄
           return new Response(JSON.stringify({ summary: cleanYtDescription(unescapedDesc) }), { headers: corsHeaders });
         }
 
-        // 報導者一般文章網址
-        return new Response(JSON.stringify({ summary: extractArticleSummary(html) }), { headers: corsHeaders });
+        const summary = extractArticleSummary(html);
+        const youtube = extractYoutubeUrl(html);
+        return new Response(JSON.stringify({ summary, youtube }), { headers: corsHeaders });
       } catch (e) {
         return new Response(JSON.stringify({ summary: "", error: e.message }), { headers: corsHeaders });
       }
     }
 
-    // ========== 模式 B：抓取本週（近 7 天）報導者文章 + 中央社 & 公視 4 分鐘以下 YouTube 影片 ==========
+    // ========== 模式 B：抓取本週（近 7 天）新聞與影片 ==========
     const cutoffTime = Date.now() - 7 * 24 * 60 * 60 * 1000;
     const results = [];
     const seenLinks = new Set();
-
-    // 共用 YouTube 搜尋抓取函式（限定本週上傳 + 4 分鐘以下）
-    const fetchYoutubeChannelNews = async (query, sourceName, ownerKeyword) => {
-      try {
-        const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgYIAxABGAE%253D`;
-        const res = await fetch(searchUrl, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept-Language": "zh-TW,zh;q=0.9"
-          }
-        });
-        if (!res.ok) return;
-        const html = await res.text();
-
-        const dataMatch = html.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/);
-        if (!dataMatch) return;
-        const ytData = JSON.parse(dataMatch[1]);
-
-        const sections = ytData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
-        for (const sec of sections) {
-          const items = sec?.itemSectionRenderer?.contents || [];
-          for (const item of items) {
-            const v = item?.videoRenderer;
-            if (!v || !v.videoId) continue;
-
-            const owner = v?.ownerText?.runs?.[0]?.text || "";
-            if (!owner.includes(ownerKeyword)) continue;
-
-            const lengthText = v?.lengthText?.simpleText || "";
-            const seconds = parseDurationSeconds(lengthText);
-            if (seconds > 240) continue;
-
-            const title = (v?.title?.runs?.[0]?.text || "").trim();
-            const ytLink = `https://www.youtube.com/watch?v=${v.videoId}`;
-            const snippet = (v?.detailedMetadataSnippets?.[0]?.snippetText?.runs || []).map(r => r.text).join("");
-
-            if (title && !seenLinks.has(ytLink)) {
-              seenLinks.add(ytLink);
-              results.push({
-                source: sourceName,
-                tag: `影音(${lengthText})`,
-                title,
-                summary: cleanText(snippet),
-                link: "",
-                youtube: ytLink,
-                time: Date.now()
-              });
-            }
-          }
-        }
-      } catch (e) {}
-    };
 
     // 1. 報導者 RSS
     const reporterTask = (async () => {
@@ -230,13 +141,90 @@ export default {
       } catch (e) {}
     })();
 
-    // 平行執行：報導者文章 + 中央社(4分鐘以下影片) + 公視新聞(4分鐘以下影片)
-    await Promise.all([
-      reporterTask,
-      fetchYoutubeChannelNews("中央社", "中央社", "中央社"),
-      fetchYoutubeChannelNews("公視新聞網", "公視新聞", "公視")
-    ]);
+    // 2. 中央社 YouTube（本週上傳 + 4 分鐘以下）
+    const cnaYoutubeTask = (async () => {
+      try {
+        const searchUrl = "https://www.youtube.com/results?search_query=%E4%B8%AD%E5%A4%AE%E7%A4%BE&sp=EgYIAxABGAE%3D";
+        const res = await fetch(searchUrl, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept-Language": "zh-TW,zh;q=0.9"
+          }
+        });
+        if (!res.ok) return;
+        const html = await res.text();
+        const dataMatch = html.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/);
+        if (!dataMatch) return;
+        const ytData = JSON.parse(dataMatch[1]);
 
+        const sections = ytData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+        for (const sec of sections) {
+          const items = sec?.itemSectionRenderer?.contents || [];
+          for (const item of items) {
+            const v = item?.videoRenderer || item?.richItemRenderer?.content?.videoRenderer;
+            if (!v || !v.videoId) continue;
+
+            const owner = v?.ownerText?.runs?.[0]?.text || "";
+            if (!owner.includes("中央社")) continue;
+
+            const lengthText = v?.lengthText?.simpleText || "";
+            if (parseDurationSeconds(lengthText) > 240) continue;
+
+            const title = (v?.title?.runs?.[0]?.text || "").trim();
+            const ytLink = `https://www.youtube.com/watch?v=${v.videoId}`;
+            const snippet = (v?.detailedMetadataSnippets?.[0]?.snippetText?.runs || []).map(r => r.text).join("");
+
+            if (title && !seenLinks.has(ytLink)) {
+              seenLinks.add(ytLink);
+              results.push({
+                source: "中央社",
+                tag: `影音(${lengthText})`,
+                title,
+                summary: cleanText(snippet),
+                link: "",
+                youtube: ytLink,
+                time: Date.now()
+              });
+            }
+          }
+        }
+      } catch (e) {}
+    })();
+
+    // 3. 公視新聞（從公視新聞網本週頁面抓取，點選時自動抓出 200-400 字內文 + 內嵌 YouTube 影片）
+    const ptsTask = (async () => {
+      for (const pageUrl of ["https://news.pts.org.tw/dailynews", "https://news.pts.org.tw/"]) {
+        try {
+          const res = await fetch(pageUrl, {
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+          });
+          if (!res.ok) continue;
+          const html = await res.text();
+          const matches = [...html.matchAll(/<a[^>]+href=["'](?:https?:\/\/news\.pts\.org\.tw)?(\/article\/\d+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+          for (const m of matches) {
+            const fullLink = "https://news.pts.org.tw" + m[1];
+            const innerHtml = m[2];
+            const titleAttr = innerHtml.match(/title=["']([^"']+)["']/)?.[1] || "";
+            const headingText = innerHtml.match(/<h[1-5][^>]*>([\s\S]*?)<\/h[1-5]>/i)?.[1] || "";
+            const title = cleanText(headingText || titleAttr || innerHtml);
+            if (title.length >= 8 && !seenLinks.has(fullLink)) {
+              seenLinks.add(fullLink);
+              results.push({
+                source: "公視新聞",
+                tag: "影音報導",
+                title,
+                summary: "",
+                link: fullLink,
+                youtube: "",
+                time: Date.now()
+              });
+            }
+          }
+        } catch (e) {}
+      }
+    })();
+
+    await Promise.all([reporterTask, cnaYoutubeTask, ptsTask]);
     results.sort((a, b) => b.time - a.time);
     return new Response(JSON.stringify(results.map(({ time, ...rest }) => rest)), { headers: corsHeaders });
   }
