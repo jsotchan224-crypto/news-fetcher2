@@ -39,22 +39,23 @@ export default {
         .trim();
     };
 
-    const cleanSummary = (raw) => {
-      const text = cleanText(raw);
-      return text.length > 120 ? text.slice(0, 120) + "…" : text;
+    // 將文字整理成 200～400 字左右，並在句號處自然收尾
+    const formatLongSummary = (rawText) => {
+      const text = cleanText(rawText);
+      if (text.length <= 360) return text;
+      const cut = text.slice(0, 380);
+      const lastPeriod = Math.max(cut.lastIndexOf("。"), cut.lastIndexOf("！"), cut.lastIndexOf("？"));
+      return lastPeriod >= 200 ? cut.slice(0, lastPeriod + 1) : cut + "…";
     };
 
     const results = [];
     const seenLinks = new Set();
 
-    // 任務 A：平行抓取報導者與中央社全分類 RSS
+    // 任務 A：抓取報導者與中央社全分類 RSS
     const rssTask = Promise.all(feeds.map(async (feed) => {
       try {
         const res = await fetch(feed.url, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (compatible; NewsWeeklyBot/1.0)",
-            "Accept": "application/rss+xml, application/xml, text/xml, */*"
-          }
+          headers: { "User-Agent": "Mozilla/5.0 (compatible; NewsWeeklyBot/1.0)" }
         });
         if (!res.ok) return;
         const xml = await res.text();
@@ -68,9 +69,10 @@ export default {
             block.match(/<link[^>]*>([\s\S]*?)<\/link>/)?.[1] || ""
           ).trim();
           const rawDesc =
+            block.match(/<content:encoded[^>]*>([\s\S]*?)<\/content:encoded>/)?.[1] ||
+            block.match(/<content[^>]*>([\s\S]*?)<\/content>/)?.[1] ||
             block.match(/<description[^>]*>([\s\S]*?)<\/description>/)?.[1] ||
-            block.match(/<summary[^>]*>([\s\S]*?)<\/summary>/)?.[1] ||
-            block.match(/<content[^>]*>([\s\S]*?)<\/content>/)?.[1] || "";
+            block.match(/<summary[^>]*>([\s\S]*?)<\/summary>/)?.[1] || "";
           const rawCat = cleanText(
             block.match(/<category[^>]*term=["']([^"']+)["']/)?.[1] ||
             block.match(/<category[^>]*>([\s\S]*?)<\/category>/)?.[1] || ""
@@ -91,7 +93,7 @@ export default {
               source: feed.source,
               tag: rawCat || feed.defaultTag,
               title,
-              summary: cleanSummary(rawDesc),
+              summary: formatLongSummary(rawDesc),
               link,
               time: isNaN(pubTime) ? Date.now() : pubTime
             });
@@ -100,7 +102,7 @@ export default {
       } catch (e) {}
     }));
 
-    // 任務 B：抓取公視新聞（同時抓即時新聞頁與首頁，支援相對路徑 /article/數字）
+    // 任務 B：抓取公視新聞列表
     const ptsTask = (async () => {
       const ptsPages = [
         "https://news.pts.org.tw/dailynews",
@@ -110,25 +112,20 @@ export default {
         try {
           const res = await fetch(pageUrl, {
             headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-              "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
               "Accept-Language": "zh-TW,zh;q=0.9"
             }
           });
           if (!res.ok) continue;
           const html = await res.text();
-
-          // 同時匹配 href="/article/838719" 與 href="https://news.pts.org.tw/article/838719"
           const matches = [...html.matchAll(/<a[^>]+href=["'](?:https?:\/\/news\.pts\.org\.tw)?(\/article\/\d+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
           for (const m of matches) {
             const fullLink = "https://news.pts.org.tw" + m[1];
             const innerHtml = m[2];
-            // 優先取 title 屬性或 <h2>/<h3> 內的文字，否則取 <a> 內純文字
             const titleAttr = innerHtml.match(/title=["']([^"']+)["']/)?.[1] || "";
             const headingText = innerHtml.match(/<h[1-5][^>]*>([\s\S]*?)<\/h[1-5]>/i)?.[1] || "";
             const title = cleanText(headingText || titleAttr || innerHtml);
 
-            // 過濾掉純圖片連結或太短的導覽字眼（如「詳細內容」）
             if (title.length >= 8 && !seenLinks.has(fullLink)) {
               seenLinks.add(fullLink);
               results.push({
@@ -146,11 +143,40 @@ export default {
     })();
 
     await Promise.all([rssTask, ptsTask]);
-
-    // 依時間由新到舊排序
     results.sort((a, b) => b.time - a.time);
-    const output = results.map(({ time, ...rest }) => rest);
 
+    // 任務 C：針對摘要不足 200 字的新聞（包含公視新聞與中央社短摘要），自動進入內文補齊 200～400 字摘要
+    const enrichSummary = async (item) => {
+      if (item.summary && item.summary.length >= 200) return;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3500);
+        const res = await fetch(item.link, {
+          signal: controller.signal,
+          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+        });
+        clearTimeout(timer);
+        if (!res.ok) return;
+        const html = await res.text();
+
+        // 抓取所有較長的正文 <p> 段落（過濾掉版權宣告、記者署名等短句）
+        const paragraphs = [...html.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
+          .map(m => cleanText(m[1]))
+          .filter(p => p.length >= 25 && !/訂閱|版權所有|延伸閱讀|看更多|記者.*報導$/.test(p));
+
+        if (paragraphs.length > 0) {
+          const combined = paragraphs.slice(0, 5).join(" ");
+          if (combined.length > item.summary.length) {
+            item.summary = formatLongSummary(combined);
+          }
+        }
+      } catch (e) {}
+    };
+
+    // 平行補齊前 45 則最新新聞的完整內文摘要（避免超過 Cloudflare 單次子請求上限）
+    await Promise.all(results.slice(0, 45).map(enrichSummary));
+
+    const output = results.map(({ time, ...rest }) => rest);
     return new Response(JSON.stringify(output), { headers: corsHeaders });
   }
 };
