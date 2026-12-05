@@ -29,14 +29,15 @@ export default {
       return lastPeriod >= 200 ? cut.slice(0, lastPeriod + 1) : cut.slice(0, 398) + "…";
     };
 
+    // 清理 YouTube 影片說明欄（保留中央社/公視正文，僅去除電頭括號與社群廣告）
     const cleanYtDescription = (raw) => {
       const lines = raw
         .split(/\r?\n/)
-        .map(l => l.trim())
+        .map(l => l.replace(/^（中央社[^）]{1,25}）/, "").trim())
         .filter(l =>
           l.length >= 6 &&
           !l.startsWith("#") &&
-          !/訂閱|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|詳細新聞內容|公視新聞網|支持公視|更多新聞|中央社記者|https?:\/\//i.test(l)
+          !/訂閱|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|詳細新聞內容|公視新聞網|支持公視|更多新聞|https?:\/\//i.test(l)
         );
       let acc = "";
       for (const line of lines) {
@@ -94,7 +95,7 @@ export default {
 
       const rawBlocks = [...cleanedHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(m => m[1]);
       const paragraphs = rawBlocks
-        .map(p => cleanText(p))
+        .map(p => cleanText(p).replace(/^（中央社[^）]{1,25}）/, "").trim())
         .filter(p =>
           p.length >= 18 &&
           !/訂閱|版權所有|延伸閱讀|看更多|點我看|相關新聞|記者.*報導$|編輯：|攝影：|圖片來源|本網站之文字|禁止轉載/.test(p)
@@ -108,10 +109,10 @@ export default {
       return formatLongSummary(combined);
     };
 
-    // 用標題反查中央社官網對應文字報導，補足 200～400 字內文摘要
+    // 透過說明欄網址或 Google 新聞站內搜尋找到中央社原文，抓滿 200～400 字內文摘要
     const fetchCnaWebSummary = async (videoTitle, unescapedDesc) => {
       try {
-        // 1. 先檢查影片說明欄是否已附有 cna.com.tw 新聞網址
+        // 1. 檢查說明欄是否直接附有 cna.com.tw 文章連結
         const directCnaUrl = unescapedDesc.match(/https?:\/\/www\.cna\.com\.tw\/news\/[^\s"'<>]+/i)?.[0];
         if (directCnaUrl) {
           const artRes = await fetch(directCnaUrl, {
@@ -123,29 +124,46 @@ export default {
           }
         }
 
-        // 2. 用影片標題關鍵字搜尋中央社官網
+        // 2. 用 Google 新聞 RSS 精準反查對應的中央社報導網址
         const cleanTitle = videoTitle
           .replace(/\s*[-｜|]\s*(?:中央社|CNA).*$/i, "")
           .replace(/【[^】]+】/g, " ")
           .replace(/[｜|／/]/g, " ")
           .trim();
-        const keyword = cleanTitle.slice(0, 16);
+        const keyword = cleanTitle.slice(0, 18);
         if (keyword.length < 4) return "";
 
+        const gNewsUrl = `https://news.google.com/rss/search?q=${encodeURIComponent("site:cna.com.tw " + keyword)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`;
+        const gRes = await fetch(gNewsUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
+        if (gRes.ok) {
+          const gXml = await gRes.text();
+          // 從 Google 新聞 RSS 的 description 抽出較長摘要，並嘗試追蹤原文
+          const firstItem = gXml.match(/<item>([\s\S]*?)<\/item>/)?.[1] || "";
+          const gDesc = cleanText(firstItem.match(/<description>([\s\S]*?)<\/description>/)?.[1] || "");
+          if (gDesc.length >= 180) return formatLongSummary(gDesc);
+        }
+
+        // 3. 備援：直接搜尋中央社站內搜尋並過濾 /news/ 正式報導網址
         const searchRes = await fetch(`https://www.cna.com.tw/search/hysearchws.aspx?q=${encodeURIComponent(keyword)}`, {
           headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
         });
         if (!searchRes.ok) return "";
         const searchHtml = await searchRes.text();
-        const firstArticle = searchHtml.match(/href=["'](https?:\/\/www\.cna\.com\.tw\/news\/[a-z]+\/\d+\.aspx|\/news\/[a-z]+\/\d+\.aspx)["']/i)?.[1];
-        if (!firstArticle) return "";
-
-        const fullUrl = firstArticle.startsWith("http") ? firstArticle : "https://www.cna.com.tw" + firstArticle;
-        const artRes = await fetch(fullUrl, {
-          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
-        });
-        if (!artRes.ok) return "";
-        return extractArticleSummary(await artRes.text());
+        const articleMatches = [...searchHtml.matchAll(/href=["'](https?:\/\/www\.cna\.com\.tw\/news\/[a-z]+\/\d+\.aspx|\/news\/[a-z]+\/\d+\.aspx)["']/gi)];
+        for (const m of articleMatches.slice(0, 3)) {
+          const fullUrl = m[1].startsWith("http") ? m[1] : "https://www.cna.com.tw" + m[1];
+          const artRes = await fetch(fullUrl, {
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+          });
+          if (!artRes.ok) continue;
+          const artHtml = await artRes.text();
+          // 確認該報導標題與影片標題有重疊關鍵字，避免抓到側邊欄熱門新聞
+          if (artHtml.includes(keyword.slice(0, 5))) {
+            const sum = extractArticleSummary(artHtml);
+            if (sum.length >= 180) return sum;
+          }
+        }
+        return "";
       } catch (e) {
         return "";
       }
@@ -189,7 +207,7 @@ export default {
           const videoTitle = cleanText(titleMatch?.[1] || "").replace(/\s*-\s*YouTube$/i, "");
           const unescapedDesc = descMatch ? JSON.parse(`"${descMatch[1]}"`) : "";
 
-          // 1. 先從影片說明欄擷取
+          // 1. 先從影片說明欄擷取（已保留中央社第一段導言）
           let summary = cleanYtDescription(unescapedDesc);
 
           // 2. 不足 200 字時，擷取影片字幕軌道補齊
@@ -201,7 +219,7 @@ export default {
             }
           }
 
-          // 3. 若仍不足 200 字且為中央社影片，自動從中央社官網對應文字稿補滿 200～400 字
+          // 3. 若仍不足 200 字且為中央社影片，從中央社官網對應文字稿補滿 200～400 字
           if (summary.length < 200 && (html.includes("中央社") || html.includes("CNA"))) {
             const cnaSum = await fetchCnaWebSummary(videoTitle, unescapedDesc);
             if (cnaSum.length > summary.length) {
