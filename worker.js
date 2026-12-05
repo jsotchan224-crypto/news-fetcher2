@@ -88,12 +88,13 @@ export default {
       return formatLongSummary(combined);
     };
 
-    // 從公視新聞網文章內抽出內嵌的 YouTube 影片網址
+    // 從公視新聞網文章內抽出內嵌的 YouTube 影片網址（支援一般網址、youtube-nocookie、跳脫斜線 \/、以及 JSON embedUrl）
     const extractYoutubeUrl = (html) => {
       const normalized = html.replace(/\\\//g, "/");
       const ytMatch =
-        normalized.match(/(?:youtube\.com\/embed\/|youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/) ||
-        normalized.match(/data-video-id=["']([\w-]{11})["']/i);
+        normalized.match(/(?:youtube(?:-nocookie)?\.com\/(?:embed|v|shorts)\/|youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/i) ||
+        normalized.match(/"embedUrl"\s*:\s*"[^"]*?([\w-]{11})"/i) ||
+        normalized.match(/data-(?:video-)?id=["']([\w-]{11})["']/i);
       return ytMatch ? `https://www.youtube.com/watch?v=${ytMatch[1]}` : "";
     };
 
@@ -118,14 +119,23 @@ export default {
         const summary = extractArticleSummary(html);
         let youtube = extractYoutubeUrl(html);
 
-        // 若公視文章頁內未直接嵌入 YouTube 連結，改用標題向 YouTube 搜尋對應的公視新聞影片
+        // 若公視文章頁內未直接嵌入 YouTube 連結，清理標題後向 YouTube 搜尋對應的公視新聞影片
         if (!youtube && targetUrl.includes("news.pts.org.tw")) {
-          const rawTitle = cleanText(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || "");
-          if (rawTitle.length >= 6) {
-            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視新聞 " + rawTitle)}`;
+          const rawTitle = cleanText(
+            html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
+            html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([\s\S]*?)["']/i)?.[1] || ""
+          )
+            .replace(/｜公視新聞網.*$/i, "")
+            .replace(/【[^】]+】/g, " ")
+            .replace(/[「」『』？?！!、，,：:]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+
+          if (rawTitle.length >= 4) {
+            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視 " + rawTitle)}`;
             const ytRes = await fetch(ytSearchUrl, {
               headers: {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 "Accept-Language": "zh-TW,zh;q=0.9"
               }
             });
@@ -138,7 +148,7 @@ export default {
                 for (const sec of sections) {
                   const items = sec?.itemSectionRenderer?.contents || [];
                   for (const item of items) {
-                    const v = item?.videoRenderer;
+                    const v = item?.videoRenderer || item?.richItemRenderer?.content?.videoRenderer;
                     const owner = v?.ownerText?.runs?.[0]?.text || "";
                     if (v?.videoId && (owner.includes("公視") || owner.includes("PTS"))) {
                       youtube = `https://www.youtube.com/watch?v=${v.videoId}`;
