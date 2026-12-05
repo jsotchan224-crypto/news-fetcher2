@@ -41,6 +41,16 @@ export default {
       return formatLongSummary(lines.join(" "));
     };
 
+    // 將 "03:45" 或 "1:02:10" 換算成總秒數
+    const parseDurationSeconds = (durationStr) => {
+      if (!durationStr || !durationStr.includes(":")) return Infinity;
+      const parts = durationStr.trim().split(":").map(Number);
+      if (parts.some(isNaN)) return Infinity;
+      if (parts.length === 2) return parts[0] * 60 + parts[1];
+      if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      return Infinity;
+    };
+
     // ========== 模式 A：針對單一網址抓取 250～400 字完整內文摘要 ==========
     if (targetUrl && targetUrl.startsWith("https://")) {
       try {
@@ -85,7 +95,7 @@ export default {
       }
     }
 
-    // ========== 模式 B：抓取本週（近 7 天）新聞與中央社 YouTube 影片 ==========
+    // ========== 模式 B：抓取本週（近 7 天）新聞與 4 分鐘以下中央社 YouTube 影片 ==========
     const cutoffTime = Date.now() - 7 * 24 * 60 * 60 * 1000;
     const results = [];
     const seenLinks = new Set();
@@ -123,11 +133,11 @@ export default {
       } catch (e) {}
     })();
 
-    // 2. 中央社 YouTube 影片（透過 YouTube 搜尋頁面抓取「中央社」本週最新影片）
+    // 2. 中央社 YouTube 影片（本週上傳 + 4 分鐘以下）
     const cnaYoutubeTask = (async () => {
       try {
-        // sp=EgIIAw%253D%253D 為 YouTube 篩選條件：「本週上傳 (This week)」
-        const searchUrl = "https://www.youtube.com/results?search_query=%E4%B8%AD%E5%A4%AE%E7%A4%BE&sp=EgIIAw%253D%253D";
+        // sp=EgYIAxABGAE%253D 代表 YouTube 篩選：「本週上傳」且「4 分鐘以下」
+        const searchUrl = "https://www.youtube.com/results?search_query=%E4%B8%AD%E5%A4%AE%E7%A4%BE&sp=EgYIAxABGAE%253D";
         const res = await fetch(searchUrl, {
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -137,7 +147,6 @@ export default {
         if (!res.ok) return;
         const html = await res.text();
 
-        // 解析 YouTube 搜尋結果內嵌的 ytInitialData JSON
         const dataMatch = html.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/);
         if (!dataMatch) return;
         const ytData = JSON.parse(dataMatch[1]);
@@ -153,6 +162,11 @@ export default {
             const owner = v?.ownerText?.runs?.[0]?.text || "";
             if (!owner.includes("中央社")) continue;
 
+            // 雙重把關：檢查影片長度必須 <= 240 秒（4 分鐘）
+            const lengthText = v?.lengthText?.simpleText || "";
+            const seconds = parseDurationSeconds(lengthText);
+            if (seconds > 240) continue;
+
             const title = (v?.title?.runs?.[0]?.text || "").trim();
             const ytLink = `https://www.youtube.com/watch?v=${v.videoId}`;
             const snippet = (v?.detailedMetadataSnippets?.[0]?.snippetText?.runs || []).map(r => r.text).join("");
@@ -161,7 +175,7 @@ export default {
               seenLinks.add(ytLink);
               results.push({
                 source: "中央社",
-                tag: "影音新聞",
+                tag: `影音(${lengthText})`,
                 title,
                 summary: cleanText(snippet),
                 link: "",
