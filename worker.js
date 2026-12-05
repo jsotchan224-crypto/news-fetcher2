@@ -7,17 +7,29 @@ export default {
     };
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
-    // 報導者、中央社（政治/國際/財經/科技）、公視新聞 RSS
+    // 報導者、中央社全頻道、公視新聞全頻道 RSS
     const feeds = [
-      { source: "報導者", defaultTag: "深度專題", url: "https://www.twreporter.org/a/rss2.xml", limit: 10 },
-      { source: "中央社", defaultTag: "國際", url: "https://feeds.feedburner.com/rsscna/intworld", limit: 5 },
-      { source: "中央社", defaultTag: "政治", url: "https://feeds.feedburner.com/rsscna/politics", limit: 4 },
-      { source: "中央社", defaultTag: "財經", url: "https://feeds.feedburner.com/rsscna/finance", limit: 4 },
-      { source: "中央社", defaultTag: "科技", url: "https://feeds.feedburner.com/rsscna/technology", limit: 4 },
-      { source: "公視新聞", defaultTag: "焦點", url: "https://news.pts.org.tw/xml/newsfeed.xml", limit: 12 }
+      // 1. 報導者（全站最新報導與專題）
+      { source: "報導者", defaultTag: "深度專題", url: "https://www.twreporter.org/a/rss2.xml" },
+
+      // 2. 中央社（全部分類 RSS）
+      { source: "中央社", defaultTag: "政治", url: "https://feeds.feedburner.com/rsscna/politics" },
+      { source: "中央社", defaultTag: "國際", url: "https://feeds.feedburner.com/rsscna/intworld" },
+      { source: "中央社", defaultTag: "兩岸", url: "https://feeds.feedburner.com/rsscna/mainland" },
+      { source: "中央社", defaultTag: "產經", url: "https://feeds.feedburner.com/rsscna/finance" },
+      { source: "中央社", defaultTag: "證券", url: "https://feeds.feedburner.com/rsscna/stock" },
+      { source: "中央社", defaultTag: "科技", url: "https://feeds.feedburner.com/rsscna/technology" },
+      { source: "中央社", defaultTag: "生活", url: "https://feeds.feedburner.com/rsscna/lifehealth" },
+      { source: "中央社", defaultTag: "社會", url: "https://feeds.feedburner.com/rsscna/social" },
+      { source: "中央社", defaultTag: "地方", url: "https://feeds.feedburner.com/rsscna/local" },
+      { source: "中央社", defaultTag: "文教", url: "https://feeds.feedburner.com/rsscna/educulture" },
+      { source: "中央社", defaultTag: "運動", url: "https://feeds.feedburner.com/rsscna/sport" },
+      { source: "中央社", defaultTag: "娛樂", url: "https://feeds.feedburner.com/rsscna/stars" },
+
+      // 3. 公視新聞（全站即時新聞總覽 RSS）
+      { source: "公視新聞", defaultTag: "焦點", url: "https://news.pts.org.tw/xml/newsfeed.xml" }
     ];
 
-    // 清理 HTML 標籤與多餘空白，擷取前 120 字作為摘要
     const cleanSummary = (raw) => {
       const text = raw
         .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
@@ -35,7 +47,8 @@ export default {
       try {
         const res = await fetch(feed.url, { headers: { "User-Agent": "Mozilla/5.0" } });
         const xml = await res.text();
-        const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, feed.limit);
+        // 不設數量上限，抓取該 RSS 回傳的所有新聞
+        const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
 
         for (const m of items) {
           const block = m[1];
@@ -57,9 +70,7 @@ export default {
             });
           }
         }
-      } catch (e) {
-        // 單一來源連線異常時略過，不影響其他新聞
-      }
+      } catch (e) {}
     }));
 
     return new Response(JSON.stringify(results), { headers: corsHeaders });
