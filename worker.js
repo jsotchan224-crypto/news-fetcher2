@@ -88,13 +88,26 @@ export default {
       return formatLongSummary(combined);
     };
 
+    // 從公視新聞網文章內抽出內嵌的 YouTube 影片網址（支援各種 embed 網址、跳脫斜線、以及 Nuxt JSON 欄位）
     const extractYoutubeUrl = (html) => {
-      const normalized = html.replace(/\\\//g, "/");
+      const normalized = html.replace(/\\\//g, "/").replace(/\\u002F/gi, "/");
       const ytMatch =
         normalized.match(/(?:youtube(?:-nocookie)?\.com\/(?:embed|v|shorts)\/|youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/i) ||
-        normalized.match(/"embedUrl"\s*:\s*"[^"]*?([\w-]{11})"/i) ||
+        normalized.match(/"(?:youtube_?id|video_?id|embedUrl)"\s*:\s*"[^"]*?([\w-]{11})"/i) ||
         normalized.match(/data-(?:video-)?id=["']([\w-]{11})["']/i);
       return ytMatch ? `https://www.youtube.com/watch?v=${ytMatch[1]}` : "";
+    };
+
+    // 遞迴掃描整個 ytInitialData JSON 找出所有 videoRenderer 物件（不怕 YouTube 改版深層巢狀結構）
+    const collectVideoRenderers = (obj, list = []) => {
+      if (!obj || typeof obj !== "object") return list;
+      if (obj.videoRenderer && obj.videoRenderer.videoId) {
+        list.push(obj.videoRenderer);
+      }
+      for (const key of Object.keys(obj)) {
+        collectVideoRenderers(obj[key], list);
+      }
+      return list;
     };
 
     const getYtChannelName = (v) => {
@@ -138,11 +151,9 @@ export default {
             .replace(/[「」『』？?！!、，,：:]/g, " ")
             .trim();
 
-          // 取前 10 個字作為核心關鍵字，命中率最高
-          const coreKeyword = rawTitle.split(/\s+/)[0].slice(0, 10);
+          const coreKeyword = rawTitle.split(/\s+/)[0].slice(0, 12);
           if (coreKeyword.length >= 4) {
-            // 加上 sp=EgIIAw%3D%3D（本週上傳），不強制限縮短片參數避免漏掉 4 分鐘出頭的新聞
-            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視新聞 " + coreKeyword)}&sp=EgIIAw%3D%3D`;
+            const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent("公視新聞網 " + coreKeyword)}`;
             const ytRes = await fetch(ytSearchUrl, {
               headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -153,22 +164,14 @@ export default {
               const ytHtml = await ytRes.text();
               const dataMatch = ytHtml.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/);
               if (dataMatch) {
-                const ytData = JSON.parse(dataMatch[1]);
-                const sections = ytData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
-                for (const sec of sections) {
-                  const items = sec?.itemSectionRenderer?.contents || [];
-                  for (const item of items) {
-                    const v = item?.videoRenderer || item?.richItemRenderer?.content?.videoRenderer;
-                    if (!v?.videoId) continue;
-                    const owner = getYtChannelName(v);
-                    const lengthText = v?.lengthText?.simpleText || "";
-                    // 確認為公視/PTS 官方頻道，且非整點新聞大直播（<= 300 秒）
-                    if ((owner.includes("公視") || owner.includes("PTS")) && parseDurationSeconds(lengthText) <= 300) {
-                      youtube = `https://www.youtube.com/watch?v=${v.videoId}`;
-                      break;
-                    }
+                const videos = collectVideoRenderers(JSON.parse(dataMatch[1]));
+                for (const v of videos) {
+                  const owner = getYtChannelName(v);
+                  const lengthText = v?.lengthText?.simpleText || "";
+                  if ((owner.includes("公視") || owner.includes("PTS")) && parseDurationSeconds(lengthText) <= 300) {
+                    youtube = `https://www.youtube.com/watch?v=${v.videoId}`;
+                    break;
                   }
-                  if (youtube) break;
                 }
               }
             }
@@ -233,37 +236,30 @@ export default {
         const html = await res.text();
         const dataMatch = html.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/);
         if (!dataMatch) return;
-        const ytData = JSON.parse(dataMatch[1]);
+        const videos = collectVideoRenderers(JSON.parse(dataMatch[1]));
 
-        const sections = ytData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
-        for (const sec of sections) {
-          const items = sec?.itemSectionRenderer?.contents || [];
-          for (const item of items) {
-            const v = item?.videoRenderer || item?.richItemRenderer?.content?.videoRenderer;
-            if (!v || !v.videoId) continue;
+        for (const v of videos) {
+          const owner = getYtChannelName(v);
+          if (!owner.includes("中央社")) continue;
 
-            const owner = getYtChannelName(v);
-            if (!owner.includes("中央社")) continue;
+          const lengthText = v?.lengthText?.simpleText || "";
+          if (parseDurationSeconds(lengthText) > 240) continue;
 
-            const lengthText = v?.lengthText?.simpleText || "";
-            if (parseDurationSeconds(lengthText) > 240) continue;
+          const title = (v?.title?.runs?.[0]?.text || "").trim();
+          const ytLink = `https://www.youtube.com/watch?v=${v.videoId}`;
+          const snippet = (v?.detailedMetadataSnippets?.[0]?.snippetText?.runs || []).map(r => r.text).join("");
 
-            const title = (v?.title?.runs?.[0]?.text || "").trim();
-            const ytLink = `https://www.youtube.com/watch?v=${v.videoId}`;
-            const snippet = (v?.detailedMetadataSnippets?.[0]?.snippetText?.runs || []).map(r => r.text).join("");
-
-            if (title && !seenLinks.has(ytLink)) {
-              seenLinks.add(ytLink);
-              results.push({
-                source: "中央社",
-                tag: `影音(${lengthText})`,
-                title,
-                summary: cleanText(snippet),
-                link: "",
-                youtube: ytLink,
-                time: Date.now()
-              });
-            }
+          if (title && !seenLinks.has(ytLink)) {
+            seenLinks.add(ytLink);
+            results.push({
+              source: "中央社",
+              tag: `影音(${lengthText})`,
+              title,
+              summary: cleanText(snippet),
+              link: "",
+              youtube: ytLink,
+              time: Date.now()
+            });
           }
         }
       } catch (e) {}
