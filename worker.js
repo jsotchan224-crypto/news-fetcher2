@@ -21,6 +21,7 @@ export default {
         .trim();
     };
 
+    // 精準控制摘要長度落在 200～400 字之間，並在句號處自然收尾
     const formatLongSummary = (rawText) => {
       const text = cleanText(rawText);
       if (text.length <= 400) return text;
@@ -29,21 +30,54 @@ export default {
       return lastPeriod >= 200 ? cut.slice(0, lastPeriod + 1) : cut.slice(0, 398) + "…";
     };
 
+    // 清理 YouTube 影片說明欄（過濾掉頻道宣傳、社群連結、Hashtag），累積組合成 200～400 字
     const cleanYtDescription = (raw) => {
       const lines = raw
         .split(/\r?\n/)
         .map(l => l.trim())
         .filter(l =>
-          l.length >= 8 &&
+          l.length >= 6 &&
           !l.startsWith("#") &&
-          !/訂閱|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|詳細新聞內容|公視新聞網|記者.*報導|https?:\/\//i.test(l)
+          !/訂閱|官方網站|Facebook|Instagram|Line|App|看更多|新聞稿|完整報導|詳細新聞內容|公視新聞網|支持公視|更多新聞|https?:\/\//i.test(l)
         );
       let acc = "";
       for (const line of lines) {
+        // 移除「記者／綜合報導」等純署名短句，保留實質新聞敘述
+        if (/^(?:記者|攝影|編輯)[／：:].{1,15}$/.test(line)) continue;
         acc = acc ? acc + " " + line : line;
-        if (acc.length >= 260) break;
+        if (acc.length >= 280) break;
       }
       return formatLongSummary(acc);
+    };
+
+    // 從 YouTube 影片頁面擷取字幕軌道（captionTracks）作為影片內容摘要補充
+    const extractYtCaptions = async (html) => {
+      try {
+        const capMatch = html.match(/"captionTracks":\s*(\[[\s\S]*?\])/);
+        if (!capMatch) return "";
+        const tracks = JSON.parse(capMatch[1]);
+        const track =
+          tracks.find(t => /zh-Hant|zh-TW/i.test(t.languageCode)) ||
+          tracks.find(t => /zh/i.test(t.languageCode)) ||
+          tracks[0];
+        if (!track || !track.baseUrl) return "";
+
+        const capRes = await fetch(track.baseUrl);
+        if (!capRes.ok) return "";
+        const capXml = await capRes.text();
+        const texts = [...capXml.matchAll(/<text[^>]*>([\s\S]*?)<\/text>/g)]
+          .map(m => cleanText(m[1]))
+          .filter(Boolean);
+
+        let joined = "";
+        for (const t of texts) {
+          joined = joined ? joined + "，" + t : t;
+          if (joined.length >= 360) break;
+        }
+        return joined ? joined + "。" : "";
+      } catch (e) {
+        return "";
+      }
     };
 
     const parseDurationSeconds = (durationStr) => {
@@ -98,7 +132,7 @@ export default {
       );
     };
 
-    // ========== 模式 A：點選單則新聞時，抓取 200～400 字完整內文摘要 ==========
+    // ========== 模式 A：點選單則新聞／影片時，抓取 200～400 字完整摘要 ==========
     if (targetUrl && targetUrl.startsWith("https://")) {
       try {
         const res = await fetch(targetUrl, {
@@ -110,34 +144,24 @@ export default {
         if (!res.ok) throw new Error("HTTP " + res.status);
         const html = await res.text();
 
+        // 直接針對 YouTube 影片本身進行摘要（優先取影片完整說明文，不足 200 字時以影片字幕補齊至 200～400 字）
         if (targetUrl.includes("youtube.com/watch")) {
           const descMatch = html.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/);
           const unescapedDesc = descMatch ? JSON.parse(`"${descMatch[1]}"`) : "";
-          const ptsLinkMatch = unescapedDesc.match(/https?:\/\/news\.pts\.org\.tw\/article\/\d+/);
           let summary = cleanYtDescription(unescapedDesc);
 
-          // 若 YouTube 說明欄太短但附有公視新聞網連結，自動補抓該篇新聞內文直到 200～400 字
-          if (summary.length < 200 && ptsLinkMatch) {
-            try {
-              const artRes = await fetch(ptsLinkMatch[0], {
-                headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
-              });
-              if (artRes.ok) {
-                const artSummary = extractArticleSummary(await artRes.text());
-                if (artSummary.length > summary.length) summary = artSummary;
-              }
-            } catch (e) {}
+          if (summary.length < 200) {
+            const captionText = await extractYtCaptions(html);
+            if (captionText) {
+              const merged = summary ? `${summary} ${captionText}` : captionText;
+              summary = formatLongSummary(merged);
+            }
           }
 
-          return new Response(
-            JSON.stringify({
-              summary,
-              link: ptsLinkMatch ? ptsLinkMatch[0] : ""
-            }),
-            { headers: corsHeaders }
-          );
+          return new Response(JSON.stringify({ summary }), { headers: corsHeaders });
         }
 
+        // 報導者一般文章網址
         return new Response(JSON.stringify({ summary: extractArticleSummary(html) }), { headers: corsHeaders });
       } catch (e) {
         return new Response(JSON.stringify({ summary: "", error: e.message }), { headers: corsHeaders });
@@ -182,7 +206,7 @@ export default {
       } catch (e) {}
     })();
 
-    // 2. YouTube 頻道官方 RSS（公視新聞網 PNN: UCexpzYDEnfmAvPSfG4xbcjA）
+    // 2. 公視新聞網 YouTube 官方頻道 RSS（UCexpzYDEnfmAvPSfG4xbcjA）
     const ptsRssTask = (async () => {
       try {
         const res = await fetch("https://www.youtube.com/feeds/videos.xml?channel_id=UCexpzYDEnfmAvPSfG4xbcjA", {
@@ -200,7 +224,6 @@ export default {
           const pubTime = pubStr ? Date.parse(pubStr) : Date.now();
 
           if (!isNaN(pubTime) && pubTime < cutoffTime) continue;
-          // 排除整點新聞大直播（標題通常含 LIVE 或 整點新聞）
           if (/LIVE|直播|整點新聞|晚間新聞完整版/i.test(title)) continue;
 
           const ytLink = videoId ? `https://www.youtube.com/watch?v=${videoId}` : "";
