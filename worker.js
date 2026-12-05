@@ -71,7 +71,6 @@ export default {
       return formatLongSummary(paragraphs.slice(0, 8).join(" "));
     };
 
-    // 從 HTML 抽出嵌入的 YouTube 影片網址
     const extractYoutubeUrl = (html) => {
       const ytMatch = html.match(/(?:youtube\.com\/embed\/|youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/);
       return ytMatch ? `https://www.youtube.com/watch?v=${ytMatch[1]}` : "";
@@ -141,10 +140,10 @@ export default {
       } catch (e) {}
     })();
 
-    // 2. 中央社 YouTube（本週上傳 + 4 分鐘以下）
-    const cnaYoutubeTask = (async () => {
+    // 共用 YouTube 搜尋函式（本週上傳 + 4 分鐘以下）
+    const searchYtVideos = async (query, sourceName, ownerKeywords) => {
       try {
-        const searchUrl = "https://www.youtube.com/results?search_query=%E4%B8%AD%E5%A4%AE%E7%A4%BE&sp=EgYIAxABGAE%3D";
+        const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgYIAxABGAE%3D`;
         const res = await fetch(searchUrl, {
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -165,7 +164,7 @@ export default {
             if (!v || !v.videoId) continue;
 
             const owner = v?.ownerText?.runs?.[0]?.text || "";
-            if (!owner.includes("中央社")) continue;
+            if (!ownerKeywords.some(k => owner.includes(k))) continue;
 
             const lengthText = v?.lengthText?.simpleText || "";
             if (parseDurationSeconds(lengthText) > 240) continue;
@@ -177,7 +176,7 @@ export default {
             if (title && !seenLinks.has(ytLink)) {
               seenLinks.add(ytLink);
               results.push({
-                source: "中央社",
+                source: sourceName,
                 tag: `影音(${lengthText})`,
                 title,
                 summary: cleanText(snippet),
@@ -189,26 +188,40 @@ export default {
           }
         }
       } catch (e) {}
-    })();
+    };
 
-    // 3. 公視新聞（從公視新聞網本週頁面抓取，點選時自動抓出 200-400 字內文 + 內嵌 YouTube 影片）
+    // 2. 中央社 YouTube
+    const cnaYoutubeTask = searchYtVideos("中央社", "中央社", ["中央社"]);
+
+    // 3. 公視新聞（先抓公視官網，若被擋或無結果則自動改從 YouTube 抓公視 4 分鐘以下影片）
     const ptsTask = (async () => {
+      let ptsCount = 0;
       for (const pageUrl of ["https://news.pts.org.tw/dailynews", "https://news.pts.org.tw/"]) {
         try {
           const res = await fetch(pageUrl, {
-            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Accept": "text/html,application/xhtml+xml",
+              "Accept-Language": "zh-TW,zh;q=0.9"
+            }
           });
           if (!res.ok) continue;
           const html = await res.text();
-          const matches = [...html.matchAll(/<a[^>]+href=["'](?:https?:\/\/news\.pts\.org\.tw)?(\/article\/\d+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+
+          // 找出所有 /article/數字 連結，並抓取標籤內或緊鄰標題文字
+          const matches = [...html.matchAll(/<a\b[^>]*href=["'](?:https?:\/\/news\.pts\.org\.tw)?(\/article\/\d+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
           for (const m of matches) {
             const fullLink = "https://news.pts.org.tw" + m[1];
+            const fullTag = m[0];
             const innerHtml = m[2];
-            const titleAttr = innerHtml.match(/title=["']([^"']+)["']/)?.[1] || "";
-            const headingText = innerHtml.match(/<h[1-5][^>]*>([\s\S]*?)<\/h[1-5]>/i)?.[1] || "";
-            const title = cleanText(headingText || titleAttr || innerHtml);
+            const titleAttr = fullTag.match(/\btitle=["']([^"']+)["']/i)?.[1] || innerHtml.match(/\btitle=["']([^"']+)["']/i)?.[1] || "";
+            const altAttr = innerHtml.match(/\balt=["']([^"']+)["']/i)?.[1] || "";
+            const headingText = innerHtml.match(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/i)?.[1] || "";
+            const title = cleanText(headingText || titleAttr || altAttr || innerHtml);
+
             if (title.length >= 8 && !seenLinks.has(fullLink)) {
               seenLinks.add(fullLink);
+              ptsCount++;
               results.push({
                 source: "公視新聞",
                 tag: "影音報導",
@@ -221,6 +234,11 @@ export default {
             }
           }
         } catch (e) {}
+      }
+
+      // 備援：如果公視官網阻擋 Cloudflare IP 導致抓到 0 則，直接改抓 YouTube 上的公視 4 分鐘以下新聞影片
+      if (ptsCount === 0) {
+        await searchYtVideos("公視新聞", "公視新聞", ["公視", "PTS"]);
       }
     })();
 
