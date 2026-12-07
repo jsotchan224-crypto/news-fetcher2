@@ -412,7 +412,7 @@ export default {
             seenLinks.add(ytLink);
             results.push({
               source: sourceName,
-              tag: `影音(${lengthText})`,
+              tag: "影音",
               title,
               summary: cleanText(snippet),
               link: "",
